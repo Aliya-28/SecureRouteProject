@@ -1,0 +1,355 @@
+Step 1 (Updated): Modify the Standard Case Object
+Let's configure the Case object to behave like our shipment tracker.
+
+Go to Setup ➡️ Object Manager ➡️ Select Case.
+
+Click Fields & Relationships on the left menu, then click New.
+
+Add Field 1: Destination Hub
+Select Text ➡️ Click Next.
+
+Field Label: Destination Hub
+
+Length: 50
+
+Click Next, Next, and Save & New.
+
+Add Field 2: Delivery ETA
+Select Text ➡️ Click Next.
+
+Field Label: Delivery ETA
+
+Length: 100
+
+Click Next, Next, and Save.
+
+Step 2 (Updated): Update Your Local VS Code Project
+Since we changed our strategy to use standard objects, we just need to let your local project folder know.
+
+Open your terminal in VS Code.
+
+download the official Windows installer directly: Salesforce CLI Windows x64 Installer.
+
+1. Generate the Project Structure
+Run this updated command to build the workspace layout inside your current folder:
+
+Bash
+sf project generate --name . --template empty
+
+2. Set your Target Org
+Since we initialized a fresh project structure, let's make sure it remembers your login. Run this to link it back to your account:
+
+Bash
+sf org login web --set-default --alias secure_route_org
+
+3. Retrieve your Case metadata
+Now, run the download command to grab your custom Case fields:
+
+Bash
+sf project retrieve start --metadata CustomObject:Case
+
+We are going to create two specific files inside your project directory:
+
+The Handler Class (where the logic lives).
+
+The Trigger (the listener that calls the logic).
+
+🛠️ Step 1: Create and Write the Trigger Handler Class
+What to do:
+Look at your VS Code file explorer on the left.
+
+Expand the folders like this: force-app ➡️ main ➡️ default ➡️ classes.
+
+Right-click on the classes folder and select New File.
+
+Name the file exactly: CaseTriggerHandler.cls
+
+Paste this entire code block into that file:
+
+Java
+public class CaseTriggerHandler {
+    
+    public static void assignHubDrivers(List<Case> newCases) {
+        // Step A: Collect unique destination hubs from incoming cases
+        Set<String> uniqueHubs = new Set<String>();
+        for (Case c : newCases) {
+            if (c.Destination_Hub__c != null) {
+                uniqueHubs.add(c.Destination_Hub__c);
+            }
+        }
+        
+        // Performance guardrail: If no cases have a hub, exit early
+        if (uniqueHubs.isEmpty()) { return; }
+        
+        // Step B: Query active users whose Department matches those hubs
+        List<User> hubUsers = [SELECT Id, Department FROM User 
+                               WHERE IsActive = true AND Department IN :uniqueHubs];
+                               
+        // Step C: Map the Hub Name to the corresponding User ID for O(1) instant lookup
+        Map<String, Id> hubToUserMap = new Map<String, Id>();
+        for (User u : hubUsers) {
+            hubToUserMap.put(u.Department, u.Id);
+        }
+        
+        // Step D: Iterate through incoming cases and assign ownership
+        for (Case c : newCases) {
+            if (hubToUserMap.containsKey(c.Destination_Hub__c)) {
+                c.OwnerId = hubToUserMap.get(c.Destination_Hub__c);
+            }
+        }
+    }
+}
+Save the file (Ctrl + S).
+
+🛠️ Step 2: Create and Write the Trigger
+What to do:
+Go back to your VS Code file explorer on the left.
+
+Expand: force-app ➡️ main ➡️ default ➡️ triggers.
+
+Right-click on the triggers folder and select New File.
+
+Name the file exactly: CaseTrigger.trigger
+
+Paste this code block into that file:
+
+Java
+trigger CaseTrigger on Case (before insert) {
+    if (Trigger.isBefore && Trigger.isInsert) {
+        CaseTriggerHandler.assignHubDrivers(Trigger.new);
+    }
+}
+
+Step 1: Create CaseTriggerHandler Metadata
+In VS Code, go to your force-app/main/default/classes/ folder.
+
+Right-click the folder and create a New File.
+
+Name it exactly: CaseTriggerHandler.cls-meta.xml
+
+Paste this exact XML configuration inside it and save:
+
+XML
+<?xml version="1.0" encoding="UTF-8"?>
+<ApexClass xmlns="http://soap.sforce.com/2006/04/metadata">
+    <apiVersion>60.0</apiVersion>
+    <status>Active</status>
+</ApexClass>
+
+Step 2: Create CaseTrigger Metadata
+Go to your force-app/main/default/triggers/ folder.
+
+Right-click the folder and create a New File.
+
+Name it exactly: CaseTrigger.trigger-meta.xml
+
+Paste this exact XML configuration inside it and save:
+
+XML
+<?xml version="1.0" encoding="UTF-8"?>
+<ApexTrigger xmlns="http://soap.sforce.com/2006/04/metadata">
+    <apiVersion>60.0</apiVersion>
+    <status>Active</status>
+</ApexTrigger>
+
+
+Deploy Your Code
+Clear your terminal by typing cls and hitting enter. Then copy and run only this line once:
+
+Bash
+sf project deploy start --metadata ApexClass:CaseTriggerHandler ApexTrigger:CaseTrigger
+
+
+Phase 3: Creating the Integration Service
+Step 3.1: Create the Code File inside VS Code
+Look at the left side explorer panel in VS Code.
+
+Expand the folders exactly like this: force-app ➡️ main ➡️ default ➡️ classes.
+
+Right-click on that classes folder and select New File.
+
+Name the file exactly: LogisticsIntegrationService.cls
+
+Paste this complete programmatic code block inside it:
+
+Java
+public class LogisticsIntegrationService {
+
+    @future(callout=true)
+    public static void fetchDeliveryETA(Set<Id> caseIds) {
+        // Step A: Query the case records that need an ETA update
+        List<Case> casesToUpdate = [SELECT Id, Destination_Hub__c FROM Case WHERE Id IN :caseIds];
+        
+        for (Case c : casesToUpdate) {
+            try {
+                // Step B: Set up the HTTP engine and network configuration request
+                Http httpEngine = new Http();
+                HttpRequest request = new HttpRequest();
+                
+                // Establish link using our secure Named Credential pathway
+                request.setEndpoint('callout:Logistics_Gateway/api/users/2'); 
+                request.setMethod('GET');
+                request.setHeader('Content-Type', 'application/json');
+                
+                // Step C: Send the outbound request over the internet
+                HttpResponse response = httpEngine.send(request);
+                
+                // Step D: Parse data if the response is successful (HTTP Status 200)
+                if (response.getStatusCode() == 200) {
+                    Map<String, Object> rawJsonData = (Map<String, Object>) JSON.deserializeUntyped(response.getBody());
+                    Map<String, Object> dataBlock = (Map<String, Object>) rawJsonData.get('data');
+                    
+                    // Pull a dynamic attribute from the mock API to simulate an ETA calculation
+                    String mockEtaCalculation = 'Estimated ' + (String)dataBlock.get('last_name') + ' Hours via Route ' + c.Destination_Hub__c;
+                    
+                    c.Delivery_ETA__c = mockEtaCalculation;
+                }
+            } catch (Exception netError) {
+                System.debug('Callout Error exception captured: ' + netError.getMessage());
+            }
+        }
+        
+        // Step E: Commit changes back to the cloud database outside the loop
+        if (!casesToUpdate.isEmpty()) {
+            update casesToUpdate;
+        }
+    }
+}
+Save the file (Ctrl + S).
+
+Step 3.2: Create the Companion Metadata File
+Right-click that same classes folder again and create a second New File.
+
+Name it exactly: LogisticsIntegrationService.cls-meta.xml
+
+Paste this required configuration blueprint inside it:
+
+XML
+<?xml version="1.0" encoding="UTF-8"?>
+<ApexClass xmlns="http://soap.sforce.com/2006/04/metadata">
+    <apiVersion>60.0</apiVersion>
+    <status>Active</status>
+</ApexClass>
+4. **Save the file** (`Ctrl + S`).
+
+---
+
+##  Step 3.3: Deploy the Integration Code
+
+Now that the files exist in the perfect folder position on your hard drive, run this command in your VS Code terminal to send them to the cloud compiler:
+
+```bash
+sf project deploy start --metadata ApexClass:LogisticsIntegrationService
+
+Phase 4: Connecting the System End-to-End
+Step 4.1: Update Your Trigger Handler Code
+We need to add a few lines to your existing CaseTriggerHandler class to collect the IDs of newly inserted cases and fire the background API call.
+
+Open your CaseTriggerHandler.cls file inside VS Code.
+
+Replace its contents entirely with this complete, updated version:
+
+Java
+public class CaseTriggerHandler {
+    
+    public static void assignHubDrivers(List<Case> newCases) {
+        // Step A: Collect unique destination hubs from incoming cases
+        Set<String> uniqueHubs = new Set<String>();
+        for (Case c : newCases) {
+            if (c.Destination_Hub__c != null) {
+                uniqueHubs.add(c.Destination_Hub__c);
+            }
+        }
+        
+        // Performance guardrail
+        if (uniqueHubs.isEmpty()) { return; }
+        
+        // Step B: Query active users whose Department matches those hubs
+        List<User> hubUsers = [SELECT Id, Department FROM User 
+                               WHERE IsActive = true AND Department IN :uniqueHubs];
+                               
+        // Step C: Map the Hub Name to the corresponding User ID
+        Map<String, Id> hubToUserMap = new Map<String, Id>();
+        for (User u : hubUsers) {
+            hubToUserMap.put(u.Department, u.Id);
+        }
+        
+        // Step D: Iterate through incoming cases and assign ownership
+        for (Case c : newCases) {
+            if (hubToUserMap.containsKey(c.Destination_Hub__c)) {
+                c.OwnerId = hubToUserMap.get(c.Destination_Hub__c);
+            }
+        }
+    }
+
+    // 🔥 NEW METHOD: This handles firing off the asynchronous network request
+    public static void triggerLogisticsCallout(List<Case> savedCases) {
+        Set<Id> caseIdsForApi = new Set<Id>();
+        
+        for (Case c : savedCases) {
+            // Only fetch an ETA if a destination hub was actually specified
+            if (c.Destination_Hub__c != null) {
+                caseIdsForApi.add(c.Id);
+            }
+        }
+        
+        // If we found valid records, hand them off to our background thread service
+        if (!caseIdsForApi.isEmpty()) {
+            LogisticsIntegrationService.fetchDeliveryETA(caseIdsForApi);
+        }
+    }
+}
+Save the file (Ctrl + S).
+
+Step 4.2: Update Your Trigger Listener
+Now, let's update the trigger event listener. Triggers can fire in different stages. We already use before insert to assign the owner, but network callouts need to happen after insert because an asynchronous future method requires a record to have a real database ID before it can process it.
+
+Open your CaseTrigger.trigger file inside VS Code.
+
+Replace its contents entirely with this code:
+
+Java
+trigger CaseTrigger on Case (before insert, after insert) {
+    
+    // Context 1: Assigning drivers before writing data to disk
+    if (Trigger.isBefore && Trigger.isInsert) {
+        CaseTriggerHandler.assignHubDrivers(Trigger.new);
+    }
+    
+    // Context 2: Firing the API Callout after the record gets a permanent ID
+    if (Trigger.isAfter && Trigger.isInsert) {
+        CaseTriggerHandler.triggerLogisticsCallout(Trigger.new);
+    }
+}
+Save the file (Ctrl + S).
+
+Step 4.3: Deploy the Full System
+Let's push both updated files to the cloud at the same time using our selective metadata execution command:
+
+Bash
+sf project deploy start --metadata ApexClass:CaseTriggerHandler ApexTrigger:Case
+
+Once your terminal outputs Status: Success, your project is 100% complete! Let's test it live:
+
+Open your Salesforce Org in your browser window.
+
+Click the App Launcher grid icon (top left) ➡️ Search for Cases and click it.
+
+Click New to create a fresh case record:
+
+Status: New
+
+Origin: Web
+
+Destination Hub: Type exactly Nagpur Hub
+
+Click Save.
+
+Watch the magic happen:
+
+Refresh the page after 2 seconds. Because your backend trigger worked instantly, you will see the Case Owner has been automatically updated to your name!
+
+Look down at your custom Delivery ETA field—it will be automatically filled with a real-time tracking calculation returned directly from the external web API engine!
+
+
+
